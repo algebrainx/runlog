@@ -308,5 +308,120 @@ class TestCli(Base):
         self.assertNotIn("\033", out)
 
 
+class TestCrashDetection(Base):
+    def _fake_run(self, age, pid, host=None, interval=5.0, with_hb=True):
+        import platform
+        import time
+        d = os.path.join(self.root, "runs", "20260101-000000-abcd")
+        os.makedirs(d)
+        meta = {"id": "20260101-000000-abcd", "project": "p", "status": "running",
+                "pid": pid, "host": host or platform.node(),
+                "heartbeat_interval": interval, "params": {}, "start": "x", "end": None}
+        with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        if with_hb:
+            hb = os.path.join(d, "heartbeat")
+            open(hb, "w").close()
+            t = time.time() - age
+            os.utime(hb, (t, t))
+        return d
+
+    def test_heartbeat_file_created_and_updated(self):
+        import time
+        r = self.make(heartbeat=0.05)
+        hb = os.path.join(r.dir, "heartbeat")
+        self.assertTrue(os.path.exists(hb))
+        first = os.path.getmtime(hb)
+        deadline = time.time() + 5
+        while os.path.getmtime(hb) == first and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertGreater(os.path.getmtime(hb), first)
+        r.finish()
+        self.assertFalse(r._hb_thread.is_alive())
+
+    def test_heartbeat_disabled(self):
+        r = self.make(heartbeat=0)
+        self.assertFalse(os.path.exists(os.path.join(r.dir, "heartbeat")))
+        r.finish()
+
+    def test_stale_heartbeat_dead_pid_is_crashed(self):
+        self._fake_run(age=60, pid=2 ** 22 + 12345)
+        code, out = cli("ls", root=self.root)
+        self.assertIn("crashed", out)
+        code, out = cli("ls", "--status", "crashed", root=self.root)
+        self.assertIn("20260101-000000-abcd", out)
+        code, out = cli("show", "2026", root=self.root)
+        self.assertIn("crashed", out)
+
+    def test_fresh_heartbeat_is_running(self):
+        self._fake_run(age=1, pid=2 ** 22 + 12345)
+        self.assertEqual(runlog.load_runs(self.root)[0]["status"], "running")
+
+    def test_stale_but_pid_alive_not_crashed(self):
+        self._fake_run(age=60, pid=os.getpid())
+        self.assertEqual(runlog.load_runs(self.root)[0]["status"], "running")
+
+    def test_other_host_stale_is_crashed(self):
+        self._fake_run(age=60, pid=os.getpid(), host="some-other-host")
+        self.assertEqual(runlog.load_runs(self.root)[0]["status"], "crashed")
+
+    def test_no_heartbeat_file_never_flagged(self):
+        self._fake_run(age=0, pid=2 ** 22 + 1, with_hb=False)
+        self.assertEqual(runlog.load_runs(self.root)[0]["status"], "running")
+
+    def test_gc_mark_crashed_persists(self):
+        d = self._fake_run(age=60, pid=2 ** 22 + 12345)
+        code, out = cli("gc", "--mark-crashed", root=self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("1 run(s)", out)
+        meta = json.load(open(os.path.join(d, "meta.json"), encoding="utf-8"))
+        self.assertEqual(meta["status"], "crashed")
+        self.assertIsNotNone(meta["end"])
+        self.assertNotIn("_dir", meta)
+        code, out = cli("gc", "--mark-crashed", root=self.root)
+        self.assertIn("0 run(s)", out)
+
+    def test_gc_requires_flag(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _ = cli("gc", root=self.root)
+        self.assertEqual(code, 2)
+
+    def test_finished_run_is_not_touched(self):
+        with self.make(heartbeat=0.05):
+            pass
+        self.assertEqual(runlog.load_runs(self.root)[0]["status"], "finished")
+
+    def test_real_process_terminated_mid_run(self):
+        import time
+        code = ("import sys, time; sys.path.insert(0, %r)\n"
+                "from runlog import Run\n"
+                "r = Run('p', root=%r, capture_env=False, heartbeat=0.2)\n"
+                "print('ready', flush=True)\n"
+                "time.sleep(60)\n" % (ROOT, self.root))
+        p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(p.stdout.readline().strip(), b"ready")
+            self.assertEqual(runlog.load_runs(self.root)[0]["status"], "running")
+            p.terminate()
+            p.wait(timeout=10)
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.stdout.close()
+        deadline = time.time() + 10
+        status = None
+        while time.time() < deadline:
+            status = runlog.load_runs(self.root)[0]["status"]
+            if status == "crashed":
+                break
+            time.sleep(0.1)
+        self.assertEqual(status, "crashed")
+        cli("gc", "--mark-crashed", root=self.root)
+        meta = runlog.load_runs(self.root)[0]
+        self.assertEqual(meta["status"], "crashed")
+        self.assertNotIn("_last_heartbeat", json.load(
+            open(os.path.join(meta["_dir"], "meta.json"), encoding="utf-8")))
+
+
 if __name__ == "__main__":
     unittest.main()
