@@ -1,0 +1,10 @@
+.runlog/
+__pycache__/
+*.pyc
+toy_model.txt
+.venv/
+dist/
+*.egg-info/
+.env
+.env.*
+!.env.example
