@@ -33,3 +33,8 @@ Speicherort: `Run(..., root=...)`, sonst `$RUNLOG_DIR`, sonst `./.runlog`.
 Befehle: `ls`, `show`, `compare`, `best`, `tail`, `export`, `rm`, `wrap` (Details im englischen [README](README.md)).
 
 Grenzen: keine Oberfläche, keine Plots, Artefakte werden nur referenziert. Python 3.8+, nur Standardbibliothek, MIT-Lizenz.
+
+Hart beendete Läufe (kill -9, Stromausfall): Während ein Lauf aktiv ist, aktualisiert ein Hintergrund-Thread alle 5 s
+die Datei `heartbeat` (`Run(..., heartbeat=SEKUNDEN)` oder `RUNLOG_HEARTBEAT`; `0` schaltet ab). `ls`/`show` zeigen einen
+Lauf mit Status `running`, dessen Heartbeat älter als das Dreifache des Intervalls ist (und dessen Prozess auf diesem Rechner
+nicht mehr existiert), als `crashed`. `runlog gc --mark-crashed` schreibt den Status dauerhaft.
