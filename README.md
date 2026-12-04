@@ -155,3 +155,14 @@ python -m unittest discover -s tests
 ```
 
 Python 3.8+, standard library only. MIT licensed. https://github.com/algebrainx/runlog
+
+## Docker
+
+A ready-made image is published on the GitHub Container Registry:
+
+```sh
+docker run --rm -v "$PWD:/work" ghcr.io/algebrainx/runlog ls
+```
+
+The image contains only Python and this tool, runs as a non-root user and needs no network access.
+Build it yourself with `docker build -t runlog .`.
