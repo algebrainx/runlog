@@ -76,6 +76,7 @@ Storage directory: `Run(..., root="path")`, else `$RUNLOG_DIR`, else `./.runlog`
 | `best --metric M --min\|--max [--project P] [--top N]` | rank runs by a metric |
 | `tail ID [-n N]` | latest logged metric lines |
 | `export [--csv FILE]` | one row per run: flattened params + final metrics (stdout if no file) |
+| `gc --mark-crashed` | persist `status=crashed` for runs that were hard-killed (see below) |
 | `rm ID` | delete a run |
 | `wrap [--project P] [--param k=v] [--tag T] [--parse REGEX] -- CMD...` | run any command as a tracked run |
 
@@ -87,6 +88,15 @@ matching output line (numbers are converted to float). The child process gets `R
 
 Colors are used only on a TTY and `NO_COLOR` is respected. Output is UTF-8 on Windows too.
 
+## Crashed runs
+
+While a `Run` is active, a background thread touches `heartbeat` in the run directory every
+5 seconds (`Run(..., heartbeat=SECONDS)` or `RUNLOG_HEARTBEAT=SECONDS`; `0` disables it).
+A run whose status is still `running`, whose heartbeat is older than 3x its interval and, if it was started
+on this host, whose pid no longer exists, is shown as `crashed` by `ls`, `show` and `--status crashed`.
+This detection is read-only; `runlog gc --mark-crashed` writes `status=crashed` into `meta.json`.
+A process that is stalled but alive (for example suspended) is not flagged. Runs from older versions have no heartbeat and are never flagged.
+
 ## What is stored
 
 ```
@@ -94,6 +104,7 @@ Colors are used only on a TTY and `NO_COLOR` is respected. Output is UTF-8 on Wi
   meta.json       id, project, params, tags, status, error, start/end/duration, command,
                   script, summary, artifacts, git {commit, branch, dirty, diff_hash},
                   python, platform, pip {hash, count}, gpus, seed env vars
+  heartbeat       touched every few seconds while the run is active (mtime is what counts)
   metrics.jsonl   {"ts": ..., "step": 3, "values": {"loss": 0.41}} per log call
 ```
 
@@ -145,7 +156,7 @@ Note: different git commits: code changed between runs; uncommitted changes diff
 - "Best" metric direction is guessed from the name (`loss`, `err`, `mse`... = lower is better) in `compare`; `best` takes explicit `--min/--max`.
 - Artifacts are referenced (path, hash, size), not copied or versioned.
 - `pip freeze` adds roughly a second at run start; pass `capture_env=False` to `Run` to skip git/pip/GPU capture.
-- Git info is taken from the current working directory. Runs hit by a hard kill stay `running`.
+- Git info is taken from the current working directory. Hard-killed runs are detected through the heartbeat (see above); detection needs up to 3 heartbeat intervals and cannot check pids of other hosts.
 - Concurrency safety relies on separate run directories and atomic renames; it is not designed for network filesystems.
 
 ## Development

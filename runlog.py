@@ -7,7 +7,7 @@ Library:
         run.log(loss=0.5, step=1)
 
 CLI:
-    python runlog.py ls | show | compare | best | tail | export | rm | wrap
+    python runlog.py ls | show | compare | best | tail | export | gc | rm | wrap
 
 Everything lives in a ``.runlog/`` folder (override with RUNLOG_DIR or root=).
 Python 3.8+, standard library only.
@@ -22,12 +22,17 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime
 
 __version__ = "0.1.0"
 __all__ = ["Run", "track", "log", "load_runs", "load_metrics", "main"]
+
+HEARTBEAT_FILE = "heartbeat"
+DEFAULT_HEARTBEAT = 5.0
+STALE_FACTOR = 3
 
 SEED_VARS = ("PYTHONHASHSEED", "SEED", "RANDOM_SEED", "CUDA_VISIBLE_DEVICES")
 
@@ -115,6 +120,76 @@ def _rel_script(cwd):
         return os.path.abspath(argv0)
 
 
+def _pid_alive(pid):
+    """True/False if the pid can be checked on this OS, None if unknown."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = ctypes.c_void_p
+            h = k32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+            if not h:
+                # 5 = access denied: the process exists but is not ours
+                return True if ctypes.GetLastError() == 5 else False
+            try:
+                code = ctypes.c_ulong()
+                if not k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
+                    return None
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def _heartbeat_interval(value):
+    if value is None:
+        env = os.environ.get("RUNLOG_HEARTBEAT")
+        try:
+            value = float(env) if env else DEFAULT_HEARTBEAT
+        except ValueError:
+            value = DEFAULT_HEARTBEAT
+    return max(float(value), 0.0)
+
+
+def heartbeat_state(meta, now=None):
+    """Return (crashed, last_heartbeat_ts) for a run loaded from disk.
+
+    A run is considered crashed when its status is ``running``, its heartbeat
+    file is older than 3x the run's heartbeat interval, and - if the run was
+    started on this host - its pid no longer exists. Runs without a heartbeat
+    file (older runlog versions, or heartbeat disabled) are never flagged.
+    """
+    if meta.get("status") != "running" or not meta.get("heartbeat_interval"):
+        return False, None
+    d = meta.get("_dir")
+    try:
+        last = os.path.getmtime(os.path.join(d, HEARTBEAT_FILE))
+    except (OSError, TypeError):
+        return False, None
+    age = (time.time() if now is None else now) - last
+    if age <= STALE_FACTOR * float(meta["heartbeat_interval"]):
+        return False, last
+    if meta.get("host") == platform.node() and _pid_alive(meta.get("pid")) is True:
+        return False, last  # stalled but still alive (e.g. suspended)
+    return True, last
+
+
 # --------------------------------------------------------------------- Run
 
 _stack = []
@@ -124,7 +199,7 @@ class Run:
     """One tracked run. Use as a context manager or call finish() yourself."""
 
     def __init__(self, project, params=None, tags=None, root=None,
-                 command=None, capture_env=True):
+                 command=None, capture_env=True, heartbeat=None):
         self.project = str(project)
         self.params = dict(params or {})
         self.tags = list(tags or [])
@@ -142,6 +217,9 @@ class Run:
         self._meta_extra = {}
         self._end = None
         self._duration = None
+        self.heartbeat_interval = _heartbeat_interval(heartbeat)
+        self._hb_stop = threading.Event()
+        self._hb_thread = None
 
         runs_dir = os.path.join(self.root, "runs")
         os.makedirs(runs_dir, exist_ok=True)
@@ -159,6 +237,7 @@ class Run:
         self.start = _now_iso()
         self._env = self._collect_env()
         self._write_meta()
+        self._start_heartbeat()
 
     # -- context manager
     def __enter__(self):
@@ -217,6 +296,7 @@ class Run:
         if self._finished:
             return
         self._finished = True
+        self._stop_heartbeat()
         self._end = _now_iso()
         self._duration = time.monotonic() - self._t0
         self.status = status
@@ -225,6 +305,35 @@ class Run:
         self._write_meta()
 
     # -- internals
+    def _beat(self):
+        p = os.path.join(self.dir, HEARTBEAT_FILE)
+        try:
+            if os.path.exists(p):
+                os.utime(p, None)
+            else:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("%.3f\n" % time.time())
+        except OSError:
+            pass
+
+    def _start_heartbeat(self):
+        if not self.heartbeat_interval:
+            return
+        self._beat()
+
+        def loop():
+            while not self._hb_stop.wait(self.heartbeat_interval):
+                self._beat()
+        self._hb_thread = threading.Thread(target=loop, name="runlog-heartbeat",
+                                           daemon=True)
+        self._hb_thread.start()
+
+    def _stop_heartbeat(self):
+        self._hb_stop.set()
+        t = self._hb_thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=2)
+
     def _collect_env(self):
         cwd = os.getcwd()
         env = {
@@ -250,6 +359,8 @@ class Run:
             "command": self._command or [sys.executable] + sys.argv,
             "script": _rel_script(cwd), "cwd": cwd,
             "summary": self.summary, "artifacts": self.artifacts,
+            "pid": os.getpid(), "host": platform.node(),
+            "heartbeat_interval": self.heartbeat_interval or None,
         }
         m.update(self._meta_extra)
         m.update(self._env)
@@ -325,6 +436,13 @@ def load_runs(root=None):
         except (OSError, ValueError):
             continue
         m["_dir"] = os.path.join(runs_dir, name)
+        crashed, last = heartbeat_state(m)
+        if crashed:
+            m["status"] = "crashed"
+            m["_last_heartbeat"] = last
+            if not m.get("error"):
+                m["error"] = ("no heartbeat since %s; process ended without finishing"
+                              % datetime.fromtimestamp(last).astimezone().isoformat(timespec="seconds"))
         out.append(m)
     return out
 
@@ -401,7 +519,7 @@ def _paint(text, code):
     return "\033[%sm%s\033[0m" % (code, text) if _color_on() else text
 
 
-_STATUS_COLOR = {"finished": "32", "failed": "31", "running": "33"}
+_STATUS_COLOR = {"finished": "32", "failed": "31", "crashed": "31", "running": "33"}
 
 
 def fmt(v):
@@ -677,6 +795,25 @@ def cmd_export(args):
     return 0
 
 
+def cmd_gc(args):
+    if not args.mark_crashed:
+        print("nothing to do: pass --mark-crashed to persist crashed runs", file=sys.stderr)
+        return 2
+    n = 0
+    for m in load_runs(args.root):
+        if m.get("status") != "crashed" or "_last_heartbeat" not in m:
+            continue
+        last = m.pop("_last_heartbeat")
+        d = m.pop("_dir")
+        m["status"] = "crashed"
+        m["end"] = datetime.fromtimestamp(last).astimezone().isoformat(timespec="seconds")
+        _atomic_write(os.path.join(d, "meta.json"), _dumps(m, indent=2) + "\n")
+        print("marked %s as crashed" % m["id"])
+        n += 1
+    print("%d run(s) marked crashed" % n)
+    return 0
+
+
 def cmd_rm(args):
     import shutil
     m = resolve(load_runs(args.root), args.id)
@@ -772,7 +909,7 @@ def build_parser():
     def filters(p):
         p.add_argument("--project")
         p.add_argument("--tag")
-        p.add_argument("--status", choices=["running", "finished", "failed"])
+        p.add_argument("--status", choices=["running", "finished", "failed", "crashed"])
 
     p = sub.add_parser("ls", help="list runs"); filters(p); p.set_defaults(fn=cmd_ls)
     p = sub.add_parser("show", help="show one run"); p.add_argument("id"); p.set_defaults(fn=cmd_show)
@@ -789,6 +926,10 @@ def build_parser():
     p = sub.add_parser("export", help="CSV, one row per run"); filters(p)
     p.add_argument("--csv", metavar="FILE", help="output file (default: stdout)")
     p.set_defaults(fn=cmd_export)
+    p = sub.add_parser("gc", help="housekeeping for runs that died without finishing")
+    p.add_argument("--mark-crashed", action="store_true",
+                   help="persist status=crashed for runs with a stale heartbeat")
+    p.set_defaults(fn=cmd_gc)
     p = sub.add_parser("rm", help="delete a run"); p.add_argument("id"); p.set_defaults(fn=cmd_rm)
     p = sub.add_parser("wrap", help="run any command as a tracked run")
     p.add_argument("--project"); p.add_argument("--param", action="append", metavar="k=v")
