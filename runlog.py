@@ -7,7 +7,7 @@ Library:
         run.log(loss=0.5, step=1)
 
 CLI:
-    python runlog.py ls | show | compare | best | tail | export | gc | rm | wrap
+    python runlog.py ls | summary | show | compare | best | tail | export | gc | rm | wrap
 
 Everything lives in a ``.runlog/`` folder (override with RUNLOG_DIR or root=).
 Python 3.8+, standard library only.
@@ -602,6 +602,38 @@ def cmd_ls(args):
     return 0
 
 
+def cmd_summary(args):
+    runs = _filter(load_runs(args.root), args)
+    if not runs:
+        print("no runs found")
+        return 0
+    runs = sorted(runs, key=lambda m: m.get("start") or "")
+    counts = {}
+    for m in runs:
+        counts[m.get("status", "?")] = counts.get(m.get("status", "?"), 0) + 1
+    print("%d run(s): %s" % (len(runs), ", ".join("%d %s" % (n, s) for s, n in sorted(counts.items()))))
+    durs = [m["duration"] for m in runs if isinstance(m.get("duration"), (int, float))]
+    if durs:
+        print("time: total %s, average %s, longest %s" % (
+            fmt_duration(sum(durs)), fmt_duration(sum(durs) / len(durs)), fmt_duration(max(durs))))
+    projects = {}
+    for m in runs:
+        projects.setdefault(m.get("project", ""), []).append(m)
+    rows = []
+    for name, ms in sorted(projects.items()):
+        ok = sum(1 for m in ms if m.get("status") == "finished")
+        rows.append([_trunc(name, 24), str(len(ms)), "%d%%" % round(100.0 * ok / len(ms)), ms[-1]["id"]])
+    print()
+    print(table(["project", "runs", "finished", "latest"], rows))
+    last = runs[-args.last:]
+    print("\nlatest %d:" % len(last))
+    for m in reversed(last):
+        fin = _final_metrics(m)
+        metrics = ", ".join("%s=%s" % (k, fmt(v)) for k, v in list(fin.items())[:3])
+        print("  %s  %-9s %s" % (m["id"], m.get("status", "?"), metrics or "-"))
+    return 0
+
+
 def cmd_show(args):
     m = resolve(load_runs(args.root), args.id)
     print(_paint("Run %s" % m["id"], "1"))
@@ -912,6 +944,9 @@ def build_parser():
         p.add_argument("--status", choices=["running", "finished", "failed", "crashed"])
 
     p = sub.add_parser("ls", help="list runs"); filters(p); p.set_defaults(fn=cmd_ls)
+    p = sub.add_parser("summary", help="compact overview of recent runs"); filters(p)
+    p.add_argument("--last", type=int, default=5, help="how many latest runs to list (default 5)")
+    p.set_defaults(fn=cmd_summary)
     p = sub.add_parser("show", help="show one run"); p.add_argument("id"); p.set_defaults(fn=cmd_show)
     p = sub.add_parser("compare", help="why do these two runs differ?")
     p.add_argument("a"); p.add_argument("b"); p.set_defaults(fn=cmd_compare)

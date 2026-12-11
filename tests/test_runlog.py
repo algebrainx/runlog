@@ -204,6 +204,23 @@ class TestCli(Base):
         self.assertIn("bad", out)
         self.assertNotIn(a.id, out)
 
+    def test_summary(self):
+        a, b = self.two_runs()
+        with self.assertRaises(RuntimeError):
+            with self.make("bad"):
+                raise RuntimeError("x")
+        code, out = cli("summary", root=self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("3 run(s)", out)
+        self.assertIn("1 failed", out)
+        self.assertIn("2 finished", out)
+        self.assertIn(a.id, out)
+        _, out = cli("summary", "--project", "bad", "--last", "1", root=self.root)
+        self.assertIn("1 run(s)", out)
+        self.assertNotIn(a.id, out)
+        code, out = cli("summary", "--project", "nope", root=self.root)
+        self.assertIn("no runs found", out)
+
     def test_show_prefix_and_ambiguous(self):
         a, b = self.two_runs()
         _, out = cli("show", a.id, root=self.root)

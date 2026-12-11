@@ -24,6 +24,7 @@ python runlog.py wrap --param lr=0.1 --parse "loss=(?P<loss>[\d.]+)" -- python t
 python runlog.py wrap --param lr=0.3 --parse "loss=(?P<loss>[\d.]+)" -- python train.py --lr 0.3
 
 python runlog.py ls
+python runlog.py summary         # compact overview: status counts, time, per project, latest runs
 ```
 
 ```

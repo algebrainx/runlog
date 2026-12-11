@@ -11,6 +11,7 @@ Git-Commit, uncommittete Änderungen, installierte Pakete, Python und GPU.
 ```bash
 python runlog.py wrap --param lr=0.1 --parse "loss=(?P<loss>[\d.]+)" -- python train.py --lr 0.1
 python runlog.py ls
+python runlog.py summary         # kompakte Übersicht: Status, Zeit, pro Projekt, letzte Läufe
 python runlog.py compare <ID-A> <ID-B>      # IDs dürfen abgekürzt werden
 python runlog.py best --metric val_loss --min
 python runlog.py export --csv runs.csv
